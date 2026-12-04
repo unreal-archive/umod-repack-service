@@ -4,12 +4,12 @@ plugins {
 	id 'maven-publish'
 	id 'jacoco'
 
-	id 'org.gradlex.extra-java-module-info' version '1.13.1'
-	id 'org.beryx.jlink' version '3.1.3'
+	id 'org.gradlex.extra-java-module-info' version '1.14.2'
+	id 'org.beryx.jlink' version '4.2.0'
 }
 
 group = 'org.unrealarchive'
-version = "1.2"
+version = "1.3"
 if (System.getenv().containsKey("BUILD_NUMBER")) {
 	version += ".${System.env.BUILD_NUMBER}"
 } else version += ".DEV"
@@ -30,7 +30,7 @@ jar {
 }
 
 compileJava {
-    options.release = 21
+    options.release = 25
 }
 
 jlink {
@@ -40,12 +40,155 @@ jlink {
 	imageName = "${project.name}"
 	imageDir = layout.buildDirectory.dir(project.name)
 
-	forceMerge 'slf4j'
+	/**
+	 * jboss-logging instantiates every `@MessageLogger` / `@MessageBundle` interface through
+	 * `MethodHandles.privateLookupIn`, which requires org.jboss.logging to *read* the module declaring the
+	 * interface, on top of that module opening the package (all of ours are open modules already). Those
+	 * modules cannot be declared as readable the other way around - undertow.core already requires
+	 * org.jboss.logging, and `requires` cycles are illegal - so the edges are added at launch.
+	 *
+	 * The modules needing an edge are those carrying jboss-logging's generated `*_$logger` / `*_$bundle`
+	 * classes; find them with:
+	 *   for j in build/jlinkbase/jlinkjars/*.jar; do unzip -l $j | grep -q '_\$\(logger\|bundle\)\.class' \
+	 *       && jar --describe-module --file $j | head -1; done
+	 */
+	launcher {
+		jvmArgs = ["--add-reads", "org.jboss.logging=" + [
+				'undertow.core',
+				'org.jboss.threads',
+				'org.wildfly.common',
+				'io.smallrye.common.constraint',
+				'io.smallrye.common.expression',
+				'io.smallrye.common.function',
+				'io.smallrye.common.net',
+				'unreal.archive.umodrepack.merged',
+		].join(',')]
+	}
+
+	mergedModule {
+		additive = true
+
+		// Only the JDK modules need declaring: these come from the `$JAVA_HOME/jmods` scan, which
+		// silently yields nothing on JEP 493 linkable-runtime JDKs (Temurin 24+). Everything else -
+		// third-party requires, uses, provides - is scanned from the dependency jars and is unaffected.
+		// excludeRequires drops them from the scan first, so they aren't declared twice.
+		excludeRequires 'java.logging', 'java.management', 'java.security.sasl', 'java.xml'
+		requires 'java.logging'
+		requires 'java.management'
+		requires 'java.security.sasl'
+		requires 'java.xml'
+	}
 
 	jpackage {
 		installerType = project.findProperty('installerType')
 	}
 }
+
+/**
+ * Verifies every module this build *generates* reads all the modules its classes use: the merged module
+ * holding the non-modular dependencies, and the module-infos synthesised by `extraJavaModuleInfo`.
+ *
+ * The jlink plugin infers the merged module's `requires` by scanning `$JAVA_HOME/jmods` for a package to
+ * module map, and silently declares nothing it cannot resolve - so JDKs built with JEP 493 linkable
+ * runtimes, which ship no `jmods` directory, produce a merged module reading only java.base and an image
+ * missing modules entirely. The scan also misses some references jdeps finds. Synthesised module-infos are
+ * only as complete as their hand-written `requires` list.
+ *
+ * Either way the result is an IllegalAccessError the first time the undeclared code path runs, so it is
+ * worth failing the build instead. jdeps reports what the classes really need, independently of the build
+ * JDK's packaging.
+ */
+def checkModuleReads = tasks.register('checkModuleReads') {
+	group = 'verification'
+	description = 'Checks that generated modules read every module their classes use'
+	// jlinkjars is only complete after prepareModulesDir: it adds the delegating modules, the
+	// remaining modular jars, and rewrites descriptors of jars whose dependencies were merged away
+	dependsOn tasks.named('prepareModulesDir')
+
+	def jlinkBase = layout.buildDirectory.dir('jlinkbase')
+	def buildFileName = buildFile.name
+	def release = JavaVersion.current().majorVersion
+
+	doLast {
+		def base = jlinkBase.get().asFile
+		def jlinkJars = new File(base, 'jlinkjars')
+		def finder = java.lang.module.ModuleFinder.compose(
+				java.lang.module.ModuleFinder.of(jlinkJars.toPath()),
+				java.lang.module.ModuleFinder.ofSystem())
+		def descriptorOf = { File jar ->
+			java.lang.module.ModuleFinder.of(jar.toPath()).findAll().first().descriptor()
+		}
+
+		// modules readable from the given one: its own requires, plus `requires transitive` chains
+		def readableFrom = { java.lang.module.ModuleDescriptor descriptor ->
+			Set<String> readable = []
+			def queue = new ArrayDeque<String>(descriptor.requires()*.name())
+			while (!queue.isEmpty()) {
+				def name = queue.poll()
+				if (!readable.add(name)) continue
+				finder.find(name).ifPresent { ref ->
+					ref.descriptor().requires().each { req ->
+						if (req.modifiers().contains(
+								java.lang.module.ModuleDescriptor.Requires.Modifier.TRANSITIVE)) {
+							queue.add(req.name())
+						}
+					}
+				}
+			}
+			readable
+		}
+
+		// the merged module is checked against its classes as they were before module-info was attached,
+		// since jdeps reports only declared requires for an already modular jar
+		def mergedClasses = new File(base, 'tmpmerged').listFiles()?.find { it.name.endsWith('.jar') }
+		def mergedModule = jlinkJars.listFiles()?.find {
+			it.name.contains('merged') && it.name.endsWith('.jar')
+		}
+		if (!mergedClasses || !mergedModule) throw new GradleException(
+				"No merged module found under $base - expected tmpmerged/ and jlinkjars/ jars")
+
+		def targets = [[mergedClasses, mergedModule, 'jlink { mergedModule { ... } }']]
+		jlinkJars.listFiles()?.findAll { it.name.endsWith('-module.jar') }?.each {
+			targets << [it, it, "extraJavaModuleInfo { module('...', '${descriptorOf(it).name()}') { ... } }"]
+		}
+
+		logger.info("Auditing generated modules: {}", targets.collect { it[0].name })
+		def jdeps = java.util.spi.ToolProvider.findFirst('jdeps')
+				.orElseThrow { new GradleException('jdeps is unavailable in the Gradle JVM') }
+		def problems = []
+		targets.each { classesJar, moduleJar, where ->
+			def descriptor = descriptorOf(moduleJar)
+			def args = ['-s', '--multi-release', release, '--module-path', jlinkJars.path]
+			if (classesJar == moduleJar) args += ['--add-modules', descriptor.name()]
+			def report = new StringWriter()
+			def errors = new StringWriter()
+			if (jdeps.run(new PrintWriter(report), new PrintWriter(errors),
+						  (args + classesJar.path) as String[]) != 0) {
+				throw new GradleException("jdeps failed on ${classesJar.name}: $errors")
+			}
+
+			// "jar -> module" per used module, plus pseudo-entries ("not found") to ignore
+			def used = report.toString().readLines()
+					.findAll { it.contains(' -> ') }
+					.collect { (it =~ / -> (\S+)$/).with { m -> m ? m[0][1] : null } }
+					.findAll { it ==~ /(?!java\.base$)[a-z][a-zA-Z0-9.]*/ } as Set
+
+			def missing = (used - readableFrom(descriptor)).sort()
+			if (missing) problems << "${descriptor.name()} does not read ${missing.join(', ')}\n" +
+					"\tdeclare in $buildFileName, $where:\n" +
+					missing.collect { "\t\trequires '$it'" }.join('\n')
+		}
+
+		if (problems) throw new GradleException(
+				"Generated modules are missing readability edges, which fail at runtime as an " +
+				"IllegalAccessError:\n" + problems.join('\n') +
+				"\nIn an `additive = true` mergedModule block, also `excludeRequires` those modules, so they " +
+				"are not declared twice.")
+	}
+}
+
+tasks.named('check') { dependsOn checkModuleReads }
+tasks.named('jlink') { dependsOn checkModuleReads }
 
 def tarTask = tasks.register('jlinkTar', Tar) {
 	dependsOn jlinkZip
@@ -107,18 +250,18 @@ artifacts {
 }
 
 dependencies {
-	implementation 'net.shrimpworks:unreal-package-lib:1.15.7'
-	implementation 'org.unrealarchive:common:1.23.8'
+	implementation 'net.shrimpworks:unreal-package-lib:1.15.8'
+	implementation 'org.unrealarchive:common:1.25.49'
 
-	implementation 'com.fasterxml.jackson.core:jackson-databind:2.20.1'
+	implementation 'com.fasterxml.jackson.core:jackson-databind:2.23.0'
 
-	implementation 'org.slf4j:slf4j-api:2.0.17'
-	implementation 'org.slf4j:slf4j-simple:2.0.17'
+	implementation 'org.slf4j:slf4j-api:2.0.20'
+	implementation 'org.slf4j:slf4j-simple:2.0.20'
 
-	implementation 'io.undertow:undertow-core:2.3.18.Final'
+	implementation 'io.undertow:undertow-core:2.4.4.Final'
 
-	testImplementation 'org.junit.jupiter:junit-jupiter:5.14.2'
-	testImplementation 'org.mockito:mockito-core:5.21.0'
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.14.5'
+	testImplementation 'org.mockito:mockito-core:5.25.0'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.14.2'
 }
 
@@ -129,8 +272,17 @@ extraJavaModuleInfo {
 		exports("org.xnio")
 	}
 
+	/**
+	 * `requires` of a synthesised module-info are only as complete as this list: anything missing becomes
+	 * an IllegalAccessError the first time that code path runs. Audited by `checkModuleReads`; list with
+	 * `jdeps -s --module-path build/jlinkbase/jlinkjars --add-modules <module> <the -module.jar>`.
+	 */
 	module("io.undertow:undertow-core", "undertow.core") {
 		requires("xnio.api")
+		requires("org.jboss.logging")
+		requires("org.wildfly.common")
+		requires("java.sql")
+		requires("jdk.unsupported")
 
 		exports("io.undertow")
 		exports("io.undertow.io")

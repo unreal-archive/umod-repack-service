@@ -25,6 +25,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.undertow.Handlers;
 import io.undertow.Undertow;
+import io.undertow.UndertowOptions;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.RoutingHandler;
 import io.undertow.server.handlers.form.EagerFormParsingHandler;
@@ -52,6 +53,8 @@ public class WebApp implements Closeable {
 
 	private static final int WORKER_IO_THREADS = 2;
 	private static final int WORKER_TASK_CORE_THREADS = 10;
+	// Undertow 2.4 defaults request bodies to 2mb, previously unlimited
+	private static final long MAX_UPLOAD_SIZE = 1024 * 1024 * 200; // 200mb
 
 	private static final String HTTP_UPLOAD = "/upload";
 	private static final String HTTP_DOWNLOAD = "/download/{jobId}/{fileName}";
@@ -87,6 +90,8 @@ public class WebApp implements Closeable {
 							  .setSocketOption(Options.WORKER_IO_THREADS, WORKER_IO_THREADS)
 							  .setSocketOption(Options.TCP_NODELAY, true)
 							  .setSocketOption(Options.REUSE_ADDRESSES, true)
+							  .setServerOption(UndertowOptions.MAX_ENTITY_SIZE, MAX_UPLOAD_SIZE)
+							  .setServerOption(UndertowOptions.MULTIPART_MAX_ENTITY_SIZE, MAX_UPLOAD_SIZE)
 							  .addHttpListener(bindAddress.getPort(), bindAddress.getHostString())
 							  .setHandler(handler)
 							  .build();
